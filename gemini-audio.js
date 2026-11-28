@@ -1,6 +1,7 @@
 const WebSocket = require("ws");
 const wrtc = require("wrtc");
 const { SYSTEM_INSTRUCTION, DEFAULT_GREETING } = require("./agent-instructions");
+const { createLiveConfig } = require("./live-config");
 
 const ENDPOINT =
   "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
@@ -12,7 +13,9 @@ const CLOSE_TIMEOUT = 5000;
 const VOICE_RMS_THRESHOLD = 350;
 const VAD_FRAME_SAMPLES = 160;
 const VAD_FRAME_BYTES = VAD_FRAME_SAMPLES * 2;
-const VAD_WINDOW_FRAMES = 20;
+const INTERRUPTION_WINDOW_FRAMES = 6;
+const INTERRUPTION_MIN_VOICE_FRAMES = 3;
+const INTERRUPTION_PREROLL_FRAMES = 4;
 
 async function createVoiceDetector() {
   const { default: createVad, VADMode, VADEvent } = await import("@ozymandiasthegreat/vad");
@@ -94,29 +97,21 @@ class GeminiAudio {
         this.socket = this.socketFactory(url.toString());
         this.socket.on("open", () => {
           if (this.closed) return;
+          const systemPrompt =
+            SYSTEM_INSTRUCTION +
+            (this.prompt ? `\nAdditional instructions for this call:\n${this.prompt}` : "") +
+            "\nWait until the caller first speaks. Begin your first reply with the opening greeting below. " +
+            "Use the wording as written for English, or translate it into Hindi, Arabic, or Urdu to match the caller. " +
+            "If the greeting does not identify you as an AI assistant, add that disclosure. " +
+            "Always finish your complete reply before listening again, then answer the caller's latest question.\nOpening greeting:\n" +
+            (this.greeting || DEFAULT_GREETING);
+          const liveConfig = createLiveConfig({ systemPrompt });
           this.send({
             setup: {
               model: `models/${this.model}`,
-              generationConfig: { responseModalities: ["AUDIO"] },
-              realtimeInputConfig: {
-                activityHandling: "NO_INTERRUPTION",
-                automaticActivityDetection: {
-                  startOfSpeechSensitivity: "START_SENSITIVITY_LOW",
-                  prefixPaddingMs: 200,
-                  silenceDurationMs: 700,
-                },
-              },
-              systemInstruction: {
-                parts: [{
-                  text: SYSTEM_INSTRUCTION +
-                    (this.prompt ? `\nAdditional instructions for this call:\n${this.prompt}` : "") +
-                    "\nWait until the caller first speaks. Begin your first reply with the opening greeting below. " +
-                    "Use the wording as written for English, or translate it into Hindi, Arabic, or Urdu to match the caller. " +
-                    "If the greeting does not identify you as an AI assistant, add that disclosure. " +
-                    "Always finish your complete reply before listening again, then answer the caller's latest question.\nOpening greeting:\n" +
-                    (this.greeting || DEFAULT_GREETING),
-                }],
-              },
+              generationConfig: { responseModalities: liveConfig.responseModalities },
+              realtimeInputConfig: liveConfig.realtimeInputConfig,
+              systemInstruction: liveConfig.systemInstruction,
             },
           });
         });
@@ -141,7 +136,6 @@ class GeminiAudio {
               this.queuedSamples = 0;
               this.modelGenerating = false;
               this.discardInterruptedOutput = false;
-              clearTimeout(this.interruptionTimeout);
               return;
             }
             for (const part of content.modelTurn?.parts || []) {
@@ -153,7 +147,6 @@ class GeminiAudio {
             if (content.generationComplete || content.turnComplete) {
               this.modelGenerating = false;
               this.discardInterruptedOutput = false;
-              clearTimeout(this.interruptionTimeout);
             }
           } catch (error) {
             this.fail(`Gemini audio response error: ${error.message}`);
@@ -354,23 +347,43 @@ class GeminiAudio {
     if (agentSpeaking && !this.wasAgentSpeaking) {
       this.voiceWindow = [];
       this.preRoll = [];
+      this.discardInterruptedOutput = false;
     }
     this.wasAgentSpeaking = agentSpeaking;
     this.voiceWindow.push(isVoice);
-    if (this.voiceWindow.length > VAD_WINDOW_FRAMES) this.voiceWindow.shift();
+    if (this.voiceWindow.length > INTERRUPTION_WINDOW_FRAMES) this.voiceWindow.shift();
 
-    if (!agentSpeaking || this.discardInterruptedOutput) {
-      if (!agentSpeaking && this.preRoll.length && this.voiceWindow.some(Boolean)) {
-        for (const buffered of this.preRoll) this.sendCallerFrame(buffered);
-      }
+    if (!agentSpeaking) {
+      this.discardInterruptedOutput = false;
       this.preRoll = [];
       this.sendCallerFrame(frame);
       return;
     }
 
-    // The agent finishes its reply: caller speech is replaced by silence so it never interrupts.
-    this.preRoll = [];
+    if (this.discardInterruptedOutput) {
+      this.sendCallerFrame(frame);
+      return;
+    }
+
+    this.preRoll.push(frame);
+    if (this.preRoll.length > INTERRUPTION_PREROLL_FRAMES) this.preRoll.shift();
+
+    const voicedFrames = this.voiceWindow.reduce((count, voiced) => count + (voiced ? 1 : 0), 0);
+    if (voicedFrames >= INTERRUPTION_MIN_VOICE_FRAMES) {
+      this.interruptAgentPlayback();
+      for (const buffered of this.preRoll) this.sendCallerFrame(buffered);
+      this.preRoll = [];
+      return;
+    }
+
     this.sendCallerFrame(Buffer.alloc(VAD_FRAME_BYTES));
+  }
+
+  interruptAgentPlayback() {
+    this.queue = [];
+    this.queuedSamples = 0;
+    this.modelGenerating = false;
+    this.discardInterruptedOutput = true;
   }
 
   sendCallerFrame(pcm) {
@@ -426,7 +439,6 @@ class GeminiAudio {
     if (this.failConnect) this.failConnect(new Error("Gemini Live connection closed."));
     clearInterval(this.timer);
     clearTimeout(this.closeTimer);
-    clearTimeout(this.interruptionTimeout);
     if (this.connection && this.onTrack) {
       this.connection.removeEventListener("track", this.onTrack);
     }

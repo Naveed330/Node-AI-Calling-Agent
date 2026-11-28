@@ -39,7 +39,7 @@ const SIP_WS_URL = process.env.SIP_WS_URL;
 const EXTENSION = process.env.SIP_EXTENSION;
 const PASSWORD = process.env.SIP_PASSWORD;
 
-const TEST_NUMBER = process.env.TEST_NUMBER || "0566622218";
+const TEST_NUMBER = process.env.TEST_NUMBER || "0563734084";
 const GEMINI_MODEL = process.env.GEMINI_MODEL || "gemini-3.8-live";
 
 const REGISTER_EXPIRES = Number(

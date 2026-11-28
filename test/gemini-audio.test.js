@@ -136,8 +136,13 @@ test("sends custom instructions and greeting in the Gemini setup", async () => {
   assert.match(setup.systemInstruction.parts[0].text, /Answer questions about appointments/);
   assert.match(setup.systemInstruction.parts[0].text, /Hello, welcome!/);
   assert.match(setup.systemInstruction.parts[0].text, /AI assistant/);
-  assert.equal(setup.realtimeInputConfig.activityHandling, "NO_INTERRUPTION");
-  assert.equal(setup.realtimeInputConfig.automaticActivityDetection.startOfSpeechSensitivity, "START_SENSITIVITY_LOW");
+  assert.equal(setup.realtimeInputConfig.activityHandling, "START_OF_ACTIVITY_INTERRUPTS");
+  assert.equal(setup.realtimeInputConfig.turnCoverage, "TURN_INCLUDES_ONLY_ACTIVITY");
+  assert.equal(setup.realtimeInputConfig.automaticActivityDetection.disabled, false);
+  assert.equal(setup.realtimeInputConfig.automaticActivityDetection.startOfSpeechSensitivity, "START_SENSITIVITY_HIGH");
+  assert.equal(setup.realtimeInputConfig.automaticActivityDetection.endOfSpeechSensitivity, "END_SENSITIVITY_LOW");
+  assert.equal(setup.realtimeInputConfig.automaticActivityDetection.prefixPaddingMs, 40);
+  assert.equal(setup.realtimeInputConfig.automaticActivityDetection.silenceDurationMs, 600);
   audio.close();
 });
 
@@ -175,19 +180,28 @@ test("streams the caller's first speech without generating a separate greeting p
   audio.close();
 });
 
-test("caller speech does not interrupt the agent's reply", async () => {
+test("caller speech interrupts the agent reply and forwards caller audio", async () => {
   const { audio, socket } = createAudio();
-  await connect(audio, socket);
-  const track = attachCaller(audio);
-  audio.start();
-  const part = { inlineData: { mimeType: "audio/pcm;rate=24000", data: "KgA=" } };
-  socket.message({ serverContent: { modelTurn: { parts: [part] } } });
-  for (let i = 0; i < 30; i++) callerFrame(track, 1000);
-  assert.ok(audio.queuedSamples > 0);
-  const sent = socket.sent.filter((message) => message.realtimeInput?.audio);
-  assert.equal(sent.length, 30);
-  assert.ok(sent.every((message) => Buffer.from(message.realtimeInput.audio.data, "base64").every((byte) => byte === 0)));
-  audio.close();
+  try {
+    await connect(audio, socket);
+    const track = attachCaller(audio);
+    audio.start();
+    const part = {
+      inlineData: {
+        mimeType: "audio/pcm;rate=24000",
+        data: Buffer.alloc(2400, 1).toString("base64"),
+      },
+    };
+    socket.message({ serverContent: { modelTurn: { parts: [part] } } });
+    for (let i = 0; i < 8; i++) callerFrame(track, 1000);
+    assert.equal(audio.queuedSamples, 0);
+    const sent = socket.sent.filter((message) => message.realtimeInput?.audio);
+    const decoded = sent.map((message) => Buffer.from(message.realtimeInput.audio.data, "base64").readInt16LE(0));
+    assert.ok(decoded.some((sample) => sample === 0));
+    assert.ok(decoded.some((sample) => sample === 1000));
+  } finally {
+    audio.close();
+  }
 });
 
 test("forwards caller audio again once the agent has finished speaking", async (t) => {
@@ -206,6 +220,43 @@ test("forwards caller audio again once the agent has finished speaking", async (
     Buffer.from(message.realtimeInput.audio.data, "base64").readInt16LE(0)
   ), [0, 1005]);
   audio.close();
+});
+
+test("drops Gemini chunks while interrupted until the server completes the turn", async () => {
+  const { audio, socket } = createAudio();
+  try {
+    await connect(audio, socket);
+    const track = attachCaller(audio);
+    audio.start();
+
+    socket.message({
+      serverContent: {
+        modelTurn: { parts: [{ inlineData: { mimeType: "audio/pcm;rate=24000", data: "KgA=" } }] },
+      },
+    });
+    for (let i = 0; i < 3; i++) callerFrame(track, 1000);
+    assert.equal(audio.discardInterruptedOutput, true);
+    assert.equal(audio.queuedSamples, 0);
+
+    socket.message({
+      serverContent: {
+        modelTurn: { parts: [{ inlineData: { mimeType: "audio/pcm;rate=24000", data: "KgA=" } }] },
+      },
+    });
+    assert.equal(audio.queuedSamples, 0);
+
+    socket.message({ serverContent: { turnComplete: true } });
+    assert.equal(audio.discardInterruptedOutput, false);
+
+    socket.message({
+      serverContent: {
+        modelTurn: { parts: [{ inlineData: { mimeType: "audio/pcm;rate=24000", data: "KgA=" } }] },
+      },
+    });
+    assert.ok(audio.queuedSamples > 0);
+  } finally {
+    audio.close();
+  }
 });
 
 test("cleans up a detector initialized after the call has closed", async () => {

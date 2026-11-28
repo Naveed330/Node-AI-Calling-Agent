@@ -39,14 +39,17 @@ instructions are in `agent-instructions.js`. They cover personal,
 business, real estate, and mortgage loans. These are session instructions; they
 do not retrain the Gemini model. Supply `greeting` for calls that are not about
 an existing inquiry.
+Realtime barge-in/voice interruption configuration is centralized in
+`live-config.js`. It enables Gemini activity-driven interruption handling with
+`START_OF_ACTIVITY_INTERRUPTS` and tuned automatic activity detection settings.
 
 After SIP registration, incoming calls are answered automatically once Gemini
 is ready. Once the call is confirmed, the assistant waits for the caller to
 speak before giving the default greeting. Caller audio is streamed to Gemini
 throughout the call, including during the greeting. While the assistant is
 speaking, a local voice-activity detector masks unqualified audio and requires
-at least 120 ms of sufficiently loud speech within a 200 ms window before
-clearing queued speech and forwarding the buffered caller audio. This reduces
+at least 3 voiced frames within a 60 ms window before clearing queued speech
+and forwarding buffered caller audio. This reduces
 interruptions from brief sounds and background noise while retaining the start
 of an interruption. Detection adds some delay and is not perfect: quiet speech
 may be missed, and loud speech-like noise may still trigger an interruption.
